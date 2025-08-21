@@ -1,0 +1,426 @@
+<!doctype html>
+<link rel="stylesheet" href="./v86.css">
+
+<title>Basic Emulator</title><!-- not BASIC! -->
+
+<script src="./build/libv86-debug.js"></script>
+<script src="./build/const.js"></script>
+<script>
+    "use strict";
+
+    window.onload = function () {
+        var emulator = window.emulator = new V86({
+            wasm_path: "./build/v86.wasm",
+            memory_size: 256 * 1024 * 1024,
+            vga_memory_size: 2 * 25 * 80,
+            screen_container: document.getElementById("screen_container"),
+            bios: {
+                url: "./bios/seabios.bin",
+            },
+            vga_bios: {
+                url: "./bios/vgabios.bin",
+            },
+            fda: {
+                url: "./kernel/bootfd.img",
+            },
+            autostart: true,
+        });
+
+        // Runtime controls setup
+        document.getElementById("runtime_options").style.display = "block";
+        document.getElementById("runtime_infos").style.display = "block";
+
+        // Pause/Resume button
+        var run_button = document.getElementById("run");
+        run_button.onclick = function () {
+            if (emulator.is_running()) {
+                emulator.stop();
+                run_button.value = "Resume";
+            } else {
+                emulator.run();
+                run_button.value = "Pause";
+            }
+            run_button.blur();
+        };
+
+        // Reset button
+        document.getElementById("reset").onclick = function () {
+            emulator.restart();
+            this.blur();
+        };
+
+        // Exit button
+        document.getElementById("exit").onclick = function () {
+            emulator.stop();
+            this.blur();
+        };
+
+        // Save State button
+        document.getElementById("save_state").onclick = async function () {
+            try {
+                const state = await emulator.save_state();
+                const blob = new Blob([state], { type: 'application/octet-stream' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = 'v86state.bin';
+                a.click();
+                URL.revokeObjectURL(url);
+            } catch (e) {
+                alert('Error saving state: ' + e.message);
+            }
+            this.blur();
+        };
+
+        // Load State button
+        document.getElementById("load_state").onclick = function () {
+            document.getElementById("load_state_input").click();
+            this.blur();
+        };
+
+        document.getElementById("load_state_input").onchange = async function () {
+            const file = this.files[0];
+            if (file) {
+                const reader = new FileReader();
+                reader.onload = async function (e) {
+                    try {
+                        await emulator.restore_state(e.target.result);
+                    } catch (err) {
+                        alert('Error loading state: ' + err.message);
+                    }
+                };
+                reader.readAsArrayBuffer(file);
+            }
+        };
+
+        document.getElementById("memory_dump").onclick = function () {
+            try {
+                const memory = emulator.v86.cpu.mem8;
+                const blob = new Blob([memory.buffer.slice(memory.byteOffset, memory.byteOffset + memory.length)],
+                    { type: 'application/octet-stream' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = 'v86memory.bin';
+                a.click();
+                URL.revokeObjectURL(url);
+            } catch (e) {
+                alert('Error dumping memory: ' + e.message);
+            }
+            this.blur();
+        };
+
+        document.getElementById("take_screenshot").onclick = function () {
+            try {
+                const screenshot = emulator.screen_make_screenshot();
+                if (screenshot) {
+                    window.open("").document.write(screenshot.outerHTML);
+                } else {
+                    alert('Screenshot not available');
+                }
+            } catch (e) {
+                alert('Error taking screenshot: ' + e.message);
+            }
+            this.blur();
+        };
+
+        document.getElementById("toggle_debug").onclick = function () {
+            debugVisible = !debugVisible;
+            if (debugVisible) {
+                showDebugPanels();
+                this.value = "Hide Debug";
+            } else {
+                hideDebugPanels();
+                this.value = "Show Debug";
+            }
+            this.blur();
+        };
+
+        // Timing variables (based on v86_all.js implementation)
+        let startTime = 0;
+        let totalTime = 0;
+        let lastInstructionCount = 0;
+        let totalInstructions = 0;
+        let updateInterval = null;
+
+        function updateStats() {
+            const now = Date.now();
+            const currentInstructions = emulator.v86 ? emulator.v86.cpu.instruction_counter[0] >>> 0 : 0;
+
+            // Handle instruction counter rollover
+            if (currentInstructions < lastInstructionCount) {
+                lastInstructionCount -= 4294967296;
+            }
+
+            const instructionsDelta = currentInstructions - lastInstructionCount;
+            lastInstructionCount = currentInstructions;
+            totalInstructions += instructionsDelta;
+
+            if (startTime > 0) {
+                const timeDelta = now - startTime;
+                totalTime += timeDelta;
+                startTime = now;
+
+                // Update speed display (MIPS)
+                document.getElementById("speed").textContent = (instructionsDelta / 1000 / timeDelta).toFixed(1);
+                document.getElementById("avg_speed").textContent = (totalInstructions / 1000 / totalTime).toFixed(1);
+
+                // Update running time display
+                const seconds = Math.floor(totalTime / 1000);
+                let timeText;
+                if (seconds < 60) {
+                    timeText = seconds + "s";
+                } else if (seconds < 3600) {
+                    const minutes = Math.floor(seconds / 60);
+                    const remainingSeconds = seconds % 60;
+                    timeText = minutes + "m " + (remainingSeconds < 10 ? "0" : "") + remainingSeconds + "s";
+                } else {
+                    const hours = Math.floor(seconds / 3600);
+                    const minutes = Math.floor((seconds % 3600) / 60);
+                    const remainingSeconds = seconds % 60;
+                    timeText = hours + "h " + (minutes < 10 ? "0" : "") + minutes + "m " +
+                        (remainingSeconds < 10 ? "0" : "") + remainingSeconds + "s";
+                }
+                document.getElementById("running_time").textContent = timeText;
+            }
+        }
+
+        // Listen for emulator start/stop events
+        emulator.add_listener("emulator-started", function () {
+            startTime = Date.now();
+            updateInterval = setInterval(updateStats, 1000);
+        });
+
+        emulator.add_listener("emulator-stopped", function () {
+            updateStats(); // Final update
+            if (updateInterval) {
+                clearInterval(updateInterval);
+                updateInterval = null;
+            }
+        });
+
+        // Listen for screen size changes for VGA info
+        emulator.add_listener("screen-set-size", function (data) {
+            const [width, height, bpp] = data;
+            document.getElementById("info_res").textContent = width + "x" + height + (bpp ? "x" + bpp : "");
+            document.getElementById("info_vga_mode").textContent = bpp ? "Graphical" : "Text";
+        });
+
+        // Debug panels functionality
+        let debugVisible = true;
+        let debugInterval = null;
+        
+        function showDebugPanels() {
+            document.getElementById("cpu_state_panel").style.display = "block";
+            document.getElementById("registers_panel").style.display = "block";
+            document.getElementById("idt_panel").style.display = "block";
+            document.getElementById("runtime_infos").style.display = "block";
+        }
+        
+        function hideDebugPanels() {
+            document.getElementById("cpu_state_panel").style.display = "none";
+            document.getElementById("registers_panel").style.display = "none";
+            document.getElementById("idt_panel").style.display = "none";
+            document.getElementById("runtime_infos").style.display = "none";
+        }
+        
+        showDebugPanels();
+
+        function format_number(value, pad = 8) {
+            return "0x" + ((value >>> 0).toString(16).padStart(pad, '0'))
+        }
+
+        debugInterval = setInterval(function () {
+            if (!debugVisible) return;
+            
+            try {
+                if (emulator.v86 && emulator.v86.cpu) {
+                    const cpu = emulator.v86.cpu;
+
+                    // Update CPU State panel
+                    let cpuStateText = get_state(cpu).join("\n");
+                    cpuStateText += "\n\nMemory size: " + cpu.mem8.length + " bytes";
+                    document.getElementById("cpu_state_content").textContent = cpuStateText;
+
+                    // Update Registers panel
+                    document.getElementById("registers_content").textContent = get_registers();
+
+                    // Update IDT panel
+                    document.getElementById("idt_content").textContent = get_idt(cpu).join("\n");
+
+                    function get_registers() {
+                        let [line_1, line_2] = cpu.get_regs_short()
+                        let format_line = line => line.toUpperCase().replaceAll("=", ":").replaceAll("0X", "0x").split(" ").filter(item => item !== '');
+                        let zip = (a, b) => a.map(function (e, i) { return [e, b[i]]; })
+                        return zip(format_line(line_1), format_line(line_2)).map(([e1, e2]) => e1 + "\t" + e2).join("\n")
+                    }
+
+                    function get_state(cpu) {
+                        {
+                            var mode = cpu.protected_mode[0] ? "prot" : "real";
+                            var vm = (cpu.flags[0] & FLAG_VM) ? 1 : 0;
+                            var flags = cpu.get_eflags();
+                            var iopl = cpu.getiopl();
+                            var cpl = cpu.cpl[0];
+                            var cs_eip = format_number(cpu.sreg[REG_CS], 4) + ":" + format_number(cpu.get_real_eip() >>> 0, 8);
+                            var ss_esp = format_number(cpu.sreg[REG_SS], 4) + ":" + format_number(cpu.reg32[REG_ES] >>> 0, 8);
+                            var op_size = cpu.is_32[0] ? "32" : "16";
+                            var if_ = (cpu.flags[0] & FLAG_INTERRUPT) ? 1 : 0;
+
+                            var flag_names = {
+                                [FLAG_CARRY]: "c",
+                                [FLAG_PARITY]: "p",
+                                [FLAG_ADJUST]: "a",
+                                [FLAG_ZERO]: "z",
+                                [FLAG_SIGN]: "s",
+                                [FLAG_TRAP]: "t",
+                                [FLAG_INTERRUPT]: "i",
+                                [FLAG_DIRECTION]: "d",
+                                [FLAG_OVERFLOW]: "o",
+                            };
+                            var flag_string = "";
+
+                            for (var i = 0; i < 16; i++) {
+                                if (flag_names[1 << i]) {
+                                    if (flags & 1 << i) {
+                                        flag_string += flag_names[1 << i];
+                                    }
+                                    else {
+                                        flag_string += " ";
+                                    }
+                                }
+                            }
+                            return (
+                                [
+                                    "cs:eip=" + cs_eip,
+                                    "ss:esp=" + ss_esp,
+                                    "if=" + if_,
+                                    "flgs=" + format_number(cpu.get_eflags() >>> 0, 6) + " (" + flag_string + ")",
+                                    "mode=" + mode + "/" + op_size,
+                                    "paging=" + (+((cpu.cr[0] & CR0_PG) !== 0)),
+                                    "pae=" + (+((cpu.cr[4] & CR4_PAE) !== 0)),
+                                    "iopl=" + iopl,
+                                    "cpl=" + cpl,
+                                    "cs_off=" + format_number(cpu.get_seg_cs() >>> 0, 8),
+                                    "ssize=" + (+cpu.stack_size_32[0]),
+                                ])
+                        };
+                    }
+
+                    function get_idt(cpu, skip_invald = true) {
+                        let res = []
+                        let get_row = (offset) => {
+                            var addr = cpu.translate_address_system_read(cpu.idtr_offset[0] + offset),
+                                base = cpu.read16(addr) | cpu.read16(addr + 6) << 16,
+                                selector = cpu.read16(addr + 2),
+                                type = cpu.read8(addr + 5),
+                                line,
+                                dpl = type >> 5 & 3;
+
+                            if ((type & 31) === 5) {
+                                line = "task gate ";
+                            }
+                            else if ((type & 31) === 14) {
+                                line = "intr gate ";
+                            }
+                            else if ((type & 31) === 15) {
+                                line = "trap gate ";
+                            }
+                            else {
+                                line = "invalid   ";
+                                if (skip_invald) {
+                                    return "";
+                                }
+                            }
+
+
+                            if (type & 128) {
+                                line += " P";
+                            }
+                            else {
+                                // present bit not set
+                                //continue;
+                                line += "NP";
+                            }
+
+                            return format_number(offset >> 3, 4) + " " + format_number(base >>> 0, 8) + ", " +
+                                format_number(selector, 4) + "; " + line + ";  dpl = " + dpl + ", t = " + type.toString(2);
+                        }
+
+                        for (var offset = 0; offset < cpu.idtr_size[0]; offset += 8) {
+                            let row = get_row(offset);
+                            if (row != "") {
+                                res.push(row);
+                            }
+                        }
+                        return res
+                    }
+
+                } else {
+                    document.getElementById("cpu_state_content").textContent = "Emulator not ready";
+                    document.getElementById("registers_content").textContent = "Emulator not ready";
+                    document.getElementById("idt_content").textContent = "Emulator not ready";
+                }
+            } catch (e) {
+                const errorMsg = "Debug error: " + e.message;
+                document.getElementById("cpu_state_content").textContent = errorMsg;
+                document.getElementById("registers_content").textContent = errorMsg;
+                document.getElementById("idt_content").textContent = errorMsg;
+            }
+        }, 1000);
+    }
+</script>
+
+<!-- Runtime control buttons -->
+<div id="runtime_options" style="display: none">
+    <input type="button" value="Pause" id="run">
+    <input type="button" value="Reset" id="reset">
+    <input type="button" value="Exit" id="exit">
+    <input type="button" value="Save State" id="save_state">
+    <input type="button" value="Load State" id="load_state">
+    <input type="file" style="display: none" id="load_state_input">
+    <input type="button" value="Dump Mem" id="memory_dump">
+    <input type="button" value="Screenshot" id="take_screenshot">
+    <input type="button" value="Toggle Debug" id="toggle_debug">
+    <br><br>
+</div>
+
+<!-- v86 Library Credit -->
+<div id="v86_credit" style="position: fixed; bottom: 10px; left: 10px; font-size: 12px; background-color: rgba(0,0,0,0.7); padding: 5px 8px; border-radius: 3px; border: 1px solid #444;">
+    Powered by <a href="https://github.com/copy/v86" target="_blank" style="color: #4a9eff; text-decoration: none;">v86</a>
+</div>
+
+<!-- A minimal structure for the ScreenAdapter defined in browser/screen.js -->
+<div id="screen_container">
+    <div style="white-space: pre; font: 14px monospace; line-height: 14px"></div>
+    <canvas style="display: none"></canvas>
+</div>
+
+<div id="idt_panel" class="debug-box" style="display: none">
+    <h3>IDT</h3>
+    <pre id="idt_content"></pre>
+</div>
+
+<!-- Runtime info panel -->
+<div id="runtime_infos" style="display: none">
+    <h3>INFO</h3>
+    Running: <span id="running_time">0s</span><br>
+    Speed: <span id="speed">0</span> mIPS<br>
+    Avg speed: <span id="avg_speed">0</span> mIPS<br>
+    <br>
+    <b>VGA</b><br>
+    Mode: <span id="info_vga_mode">-</span><br>
+    Resolution: <span id="info_res">-</span><br>
+    <br>
+</div>
+
+<!-- Debug panels -->
+<div id="cpu_state_panel" class="debug-box" style="display: none">
+    <h3>CPU State</h3>
+    <pre id="cpu_state_content"></pre>
+</div>
+
+<div id="registers_panel" class="debug-box" style="display: none">
+    <h3>Registers</h3>
+    <pre id="registers_content"></pre>
+</div>
